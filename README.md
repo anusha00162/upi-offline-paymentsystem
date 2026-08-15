@@ -444,7 +444,7 @@ Fifteen flows. Full diagrams for all of them are in **[FLOWS.md](FLOWS.md)**.
 | 5 | **Bridge upload** | `POST /api/mesh/flush` | Every internet-capable device uploads, in **parallel**, on purpose |
 | 6 | **Ingestion pipeline** | `POST /api/bridge/ingest` | hash → claim → decrypt → freshness → settle |
 | 7 | **Settlement** | pipeline stage 5 | `@Transactional` debit + credit + ledger insert |
-| 8 | **Insufficient funds** | balance < amount | `REJECTED` ledger row, no money moves |
+| 8 | **Insufficient funds** | balance < amount | `REJECTED` outcome + `REJECTED` ledger row, no money moves |
 | 9 | **Tamper detection** | modified ciphertext | `INVALID / decryption_failed`, ledger untouched |
 | 10 | **Concurrent duplicates** | N bridges at once | Exactly 1 `SETTLED`, N−1 `DUPLICATE_DROPPED` |
 | 11 | **Replay** | resubmitted packet | `DUPLICATE_DROPPED` inside 24h, `stale_packet` after |
@@ -619,14 +619,20 @@ X-Hop-Count: 3                           ; optional, defaults to 0
 }
 ```
 
-| `outcome` | `reason` | `transactionId` | The bridge should |
-|---|---|---|---|
-| `SETTLED` | `null` | present | delete its local copy |
-| `DUPLICATE_DROPPED` | `null` | `null` | delete its local copy |
-| `INVALID` | see below | `null` | delete its local copy — retrying won't help |
+| `outcome` | `reason` | `transactionId` | Money moved? | The bridge should |
+|---|---|---|---|---|
+| `SETTLED` | `null` | present | **yes** | delete its local copy |
+| `REJECTED` | `insufficient_funds` | present | **no** | delete its local copy — the payment failed for business reasons |
+| `DUPLICATE_DROPPED` | `null` | `null` | no (already did) | delete its local copy |
+| `INVALID` | see below | `null` | no | delete its local copy — retrying won't help |
 
-`reason` values: `decryption_failed`, `stale_packet`, `future_dated`,
-`internal_error: <message>`.
+`reason` values: `insufficient_funds`, `decryption_failed`, `stale_packet`,
+`future_dated`, `internal_error: <message>`.
+
+> **`REJECTED` vs `INVALID`:** `REJECTED` means the packet was perfectly valid —
+> correctly encrypted, fresh, untampered — but the sender didn't have the money.
+> A ledger row *is* written, recording the failed attempt. `INVALID` means the
+> packet itself was unusable and nothing was recorded.
 
 > **Design note:** returning 200 for every outcome keeps bridge-side logic to a
 > single field read, but it means standard HTTP monitoring can't see error rates.
@@ -664,6 +670,7 @@ X-Hop-Count: 3                           ; optional, defaults to 0
 |---|---|
 | `encryptDecryptRoundTrip` | Hybrid encryption is symmetric — sender, receiver, amount and nonce survive a round trip. |
 | `tamperedCiphertextIsRejected` | Flip one character in the ciphertext → `INVALID`. No exception escapes, no ledger row is written. |
+| `insufficientFundsReportsRejectedNotSettled` | Dave (₹500) tries to send ₹10,000 → outcome is `REJECTED` with reason `insufficient_funds`, a ledger row *is* written, and his balance does not move. Guards against the API reporting success for a payment that failed. |
 | `singlePacketDeliveredByThreeBridgesSettlesExactlyOnce` | **The headline test.** Three threads, one packet, released together by a `CountDownLatch`. Asserts exactly 1 `SETTLED`, exactly 2 `DUPLICATE_DROPPED`, sender debited once, receiver credited once. |
 
 Run just the headline one:
@@ -796,7 +803,6 @@ exposes that. A real deployment needs regulatory analysis and explicit consent.
 
 | Gap | Detail |
 |---|---|
-| Rejected payments report `SETTLED` | `IngestResult.settled()` is called for any non-null transaction and never inspects `status`. The **ledger** is correct; the **API response** is misleading. Needs a distinct outcome value. |
 | Nothing survives a restart | Keys are regenerated, H2 is in-memory. Packets created before a restart become permanently undecryptable. |
 | Idempotency is single-instance | `ConcurrentHashMap` guarantees exactly-once within one JVM only. Two instances behind a load balancer both claim independently; only the DB unique index saves you. Redis is required before scaling horizontally. |
 | No bridge auth, no rate limiting | `X-Bridge-Node-Id` is self-asserted and unverified, so ledger attribution isn't trustworthy. Flooding the endpoint costs an RSA operation per novel hash — a viable CPU-exhaustion vector. |

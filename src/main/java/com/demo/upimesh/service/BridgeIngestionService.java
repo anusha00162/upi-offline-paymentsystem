@@ -79,7 +79,16 @@ public class BridgeIngestionService {
     }
 
     public record IngestResult(String outcome, String packetHash, String reason, Long transactionId) {
+        /**
+         * The settlement ran, but it may have been refused for business reasons
+         * (insufficient funds). The ledger row records which; the outcome must
+         * say the same thing, or a caller reading only `outcome` tells the user
+         * they were paid when they were not.
+         */
         public static IngestResult settled(String hash, Transaction tx) {
+            if (tx.getStatus() == Transaction.Status.REJECTED) {
+                return new IngestResult("REJECTED", hash, "insufficient_funds", tx.getId());
+            }
             return new IngestResult("SETTLED", hash, null, tx.getId());
         }
         public static IngestResult duplicate(String hash) {

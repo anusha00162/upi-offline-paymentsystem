@@ -685,7 +685,8 @@ Delegates to `SettlementService.settle()` — see Flow 7.
 
 | Outcome | `reason` | `transactionId` | Meaning |
 |---|---|---|---|
-| `SETTLED` | `null` | present | Ledger updated |
+| `SETTLED` | `null` | present | Ledger updated, money moved |
+| `REJECTED` | `insufficient_funds` | present | Valid packet, but the sender lacked funds. Ledger row written, no money moved. |
 | `DUPLICATE_DROPPED` | `null` | `null` | Already seen |
 | `INVALID` | `decryption_failed` | `null` | Tampered, corrupt, or wrong key |
 | `INVALID` | `stale_packet` | `null` | Older than the freshness window |
@@ -740,14 +741,19 @@ holds when the cache is gone entirely.
 | 2 | Build a `Transaction` with the same fields as a settlement |
 | 3 | Set `status = REJECTED` |
 | 4 | Persist it |
-| 5 | Return it — the ingest result is still `SETTLED` with a transaction id |
+| 5 | Return it — `IngestResult.settled()` inspects `tx.getStatus()` and emits `outcome = "REJECTED"` with reason `insufficient_funds` |
 
-**A significant behavioural note, flagged deliberately:** the ingest response for
-a rejected payment is `outcome = "SETTLED"` carrying the id of a transaction whose
-`status` is `REJECTED`. `IngestResult.settled()` is called for any non-null
-`Transaction`, and it does not inspect the status. A caller reading only `outcome`
-will incorrectly conclude the money moved. The ledger is correct; the API response
-is misleading. Resolving this requires a distinct outcome value — see §15, F4.
+**The outcome mirrors the ledger.** `IngestResult.settled()` branches on the
+transaction's status rather than assuming any non-null `Transaction` means
+success, so a caller reading only `outcome` can never conclude the money moved
+when it did not. The `transactionId` is still returned — a `REJECTED` row is a
+real, referenceable business record.
+
+**`REJECTED` is distinct from `INVALID`.** `REJECTED` means the packet was
+entirely valid — correctly encrypted, fresh, untampered — and the ledger recorded
+a failed attempt. `INVALID` means the packet itself was unusable and nothing was
+written. Conflating them would hide double-spend evidence (§14, R2) inside
+ordinary crypto noise.
 
 **Product consequence:** this is the moment the receiver's IOU fails. The receiver
 believed they were paid; they were not. In the demo this is only a ledger row. In
@@ -978,6 +984,7 @@ Requirements use EARS phrasing. All are implemented unless marked otherwise.
 |---|---|
 | FR-23 | The system shall perform debit, credit, and ledger insert within a single database transaction. |
 | FR-24 | When the sender's balance is below the amount, the system shall write a `REJECTED` ledger row and move no money. |
+| FR-24a | When settlement is refused for business reasons, the system shall return an outcome matching the ledger status, never `SETTLED`. |
 | FR-25 | When the amount is not positive, the system shall reject the instruction. |
 | FR-26 | When either VPA is unknown, the system shall reject the instruction. |
 | FR-27 | The system shall enforce a unique constraint on `packetHash` in the ledger. |
@@ -1092,6 +1099,7 @@ X-Hop-Count: 3                        ; optional, defaults to 0
 | `outcome` | `reason` | `transactionId` | Bridge should |
 |---|---|---|---|
 | `SETTLED` | `null` | present | Delete its local copy |
+| `REJECTED` | `insufficient_funds` | present | Delete its local copy — valid packet, but the payment failed |
 | `DUPLICATE_DROPPED` | `null` | `null` | Delete its local copy |
 | `INVALID` | see below | `null` | Delete its local copy — retrying will not help |
 
@@ -1134,6 +1142,7 @@ packet injection and cache clearing.
 | AC-1 | `encryptDecryptRoundTrip` | Encrypt then decrypt preserves sender, receiver, amount, and nonce |
 | AC-2 | `tamperedCiphertextIsRejected` | One flipped character yields `INVALID`, no exception escapes, no ledger row |
 | AC-3 | `singlePacketDeliveredByThreeBridgesSettlesExactlyOnce` | Exactly 1 `SETTLED`, exactly 2 `DUPLICATE_DROPPED`, sender debited once, receiver credited once |
+| AC-4 | `insufficientFundsReportsRejectedNotSettled` | An overdrawn payment returns `REJECTED` / `insufficient_funds`, writes a ledger row, and moves no money |
 
 Run: `mvnw.cmd test`
 
@@ -1232,11 +1241,15 @@ attacker can flood the endpoint with junk; each request costs a SHA-256 and, if
 the hash is novel, a full RSA private-key operation — a viable CPU exhaustion
 vector.
 
-### R8 — Rejected payments report `outcome: SETTLED` (severity: medium, implementation)
+### R8 — Rejected payments report `outcome: SETTLED` — **RESOLVED**
 
-Documented in Flow 8. The ledger records the correct status; the API response
-does not distinguish it. A bridge or client reading only `outcome` misreports the
-result to the user.
+*Previously:* `IngestResult.settled()` was called for any non-null `Transaction`
+and never inspected `status`, so an insufficient-funds payment returned
+`outcome: "SETTLED"` alongside a ledger row marked `REJECTED`.
+
+*Now:* the factory branches on `tx.getStatus()` and emits a distinct `REJECTED`
+outcome with reason `insufficient_funds`. Regression-guarded by
+`insufficientFundsReportsRejectedNotSettled`. See Flow 8 and §12.1.
 
 ### R9 — PIN is carried but never verified (severity: medium)
 
@@ -1264,7 +1277,7 @@ Ordered by the ratio of risk closed to effort required.
 | F1 | Mutual TLS or signed certificates for bridge nodes | R7 |
 | F2 | Per-node and per-sender rate limiting | R7 |
 | F3 | Replace `ConcurrentHashMap` with Redis `SET NX EX` | R6 |
-| F4 | Distinct `REJECTED_INSUFFICIENT_FUNDS` outcome | R8 |
+| ~~F4~~ | ~~Distinct outcome for insufficient funds~~ — **done**, see R8 | R8 |
 | F5 | Private key in AWS KMS or HashiCorp Vault; scheduled rotation with an overlap window | R5, T10 |
 | F6 | Map outcomes to appropriate HTTP status codes | §12.1 note |
 | F7 | PostgreSQL with replicas, replacing in-memory H2 | R5 |

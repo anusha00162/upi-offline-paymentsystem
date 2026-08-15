@@ -95,6 +95,25 @@ class IdempotencyConcurrencyTest {
     }
 
     @Test
+    void insufficientFundsReportsRejectedNotSettled() throws Exception {
+        // dave@demo is seeded with ₹500.00
+        BigDecimal daveBefore = accounts.findById("dave@demo").orElseThrow().getBalance();
+
+        MeshPacket packet = demoService.createPacket(
+                "dave@demo", "bob@demo", new BigDecimal("10000.00"), "1234", 5);
+
+        BridgeIngestionService.IngestResult r = bridge.ingest(packet, "bridge-x", 1);
+
+        // The outcome must match the ledger row, not just report "a transaction exists"
+        assertEquals("REJECTED", r.outcome(), "overdrawn payment must not report SETTLED");
+        assertEquals("insufficient_funds", r.reason());
+        assertNotNull(r.transactionId(), "a REJECTED ledger row is still written");
+
+        // And no money moved
+        assertEquals(daveBefore, accounts.findById("dave@demo").orElseThrow().getBalance());
+    }
+
+    @Test
     void encryptDecryptRoundTrip() throws Exception {
         PaymentInstruction original = new PaymentInstruction(
                 "alice@demo", "bob@demo", new BigDecimal("123.45"),

@@ -682,7 +682,8 @@ distributed while online.
 
 | `outcome` | `reason` | `transactionId` | Meaning |
 |---|---|---|---|
-| `SETTLED` | `null` | present | Ledger updated |
+| `SETTLED` | `null` | present | Ledger updated, money moved |
+| `REJECTED` | `insufficient_funds` | present | Valid packet, sender lacked funds. Row written, no money moved. |
 | `DUPLICATE_DROPPED` | `null` | `null` | Already seen |
 | `INVALID` | `decryption_failed` | `null` | Tampered, corrupt, wrong key |
 | `INVALID` | `stale_packet` | `null` | Older than the freshness window |
@@ -783,20 +784,41 @@ distributed while online.
    └───────────────────────┬────────────────────────┘
                            ▼
    ┌──────────────────────────────────────────────────────────────────┐
-   │ ⚠⚠ KNOWN DEFECT — flagged deliberately                          │
+   │ ✓ THE OUTCOME MIRRORS THE LEDGER                                 │
    │                                                                  │
-   │   recordRejected() returns a Transaction.                        │
-   │   ingest() then calls IngestResult.settled(hash, tx)             │
-   │   because tx is non-null. It NEVER inspects tx.status.           │
+   │   IngestResult.settled() inspects tx.getStatus() rather than     │
+   │   assuming any non-null Transaction means success:               │
    │                                                                  │
-   │   API RESPONSE:  { "outcome": "SETTLED", "transactionId": 7 }    │
+   │     if (tx.getStatus() == REJECTED)                              │
+   │         return new IngestResult("REJECTED", hash,                │
+   │                                 "insufficient_funds", tx.getId());│
+   │                                                                  │
+   │   API RESPONSE:  { "outcome": "REJECTED",                        │
+   │                    "reason": "insufficient_funds",               │
+   │                    "transactionId": 7 }                          │
    │   LEDGER ROW:    { id: 7, status: "REJECTED" }                   │
    │                                                                  │
-   │   The ledger is CORRECT. The API response is MISLEADING.         │
-   │   A client reading only `outcome` tells the user they were paid  │
-   │   when they were not.                                            │
+   │   They agree. A client reading only `outcome` can NEVER tell     │
+   │   the user they were paid when they were not.                    │
    │                                                                  │
-   │   FIX: a distinct outcome value. PRD §15, item F4.               │
+   │   transactionId is STILL returned — a REJECTED row is a real,    │
+   │   referenceable business record, not an error to discard.        │
+   │                                                                  │
+   │   GUARDED BY: insufficientFundsReportsRejectedNotSettled         │
+   └──────────────────────────────────────────────────────────────────┘
+
+   ┌──────────────────────────────────────────────────────────────────┐
+   │ REJECTED  ≠  INVALID — keep these apart                          │
+   │                                                                  │
+   │   REJECTED  the packet was PERFECTLY VALID — encrypted right,    │
+   │             fresh, untampered — the sender just lacked funds.    │
+   │             A LEDGER ROW IS WRITTEN.                             │
+   │                                                                  │
+   │   INVALID   the packet itself was unusable (tampered, stale,     │
+   │             undecryptable). NOTHING IS WRITTEN.                  │
+   │                                                                  │
+   │   Conflating them would bury double-spend evidence (Flow 12)     │
+   │   inside ordinary crypto noise.                                  │
    └──────────────────────────────────────────────────────────────────┘
 
    PRODUCT CONSEQUENCE — this is the moment the receiver's IOU FAILS.
@@ -1137,13 +1159,14 @@ distributed while online.
            ▼
       ┌────────────────────────────────────┐
       │        INGESTION PIPELINE          │
-      └────┬──────────┬──────────┬─────────┘
-           │          │          │
-           ▼          ▼          ▼
-       SETTLED   DUPLICATE_   INVALID
-                  DROPPED
-           │          │          │
-           └──────────┴──────────┘
+      └───┬────────┬─────────┬─────────┬────┘
+          │        │         │         │
+          ▼        ▼         ▼         ▼
+      SETTLED  REJECTED  DUPLICATE_  INVALID
+               (valid,    DROPPED
+               no funds)
+          │        │         │         │
+          └────────┴─────────┴─────────┘
                       │
                       ▼
                   TERMINAL
